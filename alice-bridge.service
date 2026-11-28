@@ -1,0 +1,13 @@
+[Unit]
+Description=Alice line-in -> HDMI bridge with CEC receiver control
+After=sound.target
+
+[Service]
+EnvironmentFile=/etc/default/alice-bridge
+ExecStart=/usr/bin/python3 -u /usr/local/bin/alice-bridge.py
+Restart=always
+RestartSec=3
+Nice=-10
+
+[Install]
+WantedBy=multi-user.target
