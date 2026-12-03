@@ -2040,6 +2040,10 @@ header .sub { margin-left:auto; font-size:13px; color:var(--muted); text-align:r
 .field .name { flex:1 1 auto; min-width:0; }
 .field .line.wrap { flex-wrap:wrap; justify-content:flex-end; }
 .field .line.wrap .name { flex:1 1 200px; }
+.thrline { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:12px; }
+.thrline label { flex:1 1 auto; min-width:0; font-size:14.5px; }
+.thrline input[type=number] { color:var(--display-fg); background:transparent; border-color:var(--display-dim); }
+.thrhint { display:block; margin-top:6px; color:var(--display-dim); font-size:13px; line-height:1.4; }
 .field small { color:var(--muted); font-size:13.5px; line-height:1.4; }
 input[type=number], input[type=text], select {
   font:inherit; font-size:16px; color:var(--fg); background:var(--sunk); border:1px solid var(--line);
@@ -2121,7 +2125,12 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
   </div>
   <div>
     <div class="meterpad" id="thrpad" title="Красная метка: порог включения, её можно двигать"><div class="meter" id="meter" aria-hidden="true"><i id="lvl"></i><b id="thr"></b></div></div>
-    <div class="scale" style="margin-top:6px"><span id="lvltxt">звук от колонки</span><span id="thrtxt">порог</span></div>
+    <div class="scale" style="margin-top:6px"><span id="lvltxt">звук от колонки</span></div>
+    <div class="thrline">
+      <label for="ON_DB">Порог включения по звуку, dBFS</label>
+      <input type="number" id="ON_DB" form="form" step="1" min="-80" max="0">
+    </div>
+    <small class="thrhint">Звук громче порога включает ресивер. Порог двигается красной меткой или вводится числом. Молчащая колонка даёт около −62.</small>
   </div>
 </section>
 
@@ -2140,13 +2149,6 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
       <span id="vlim"></span></small>
     <div class="row-btns"><button type="button" class="link" id="remember">Подставить громкость, которая сейчас на ресивере</button>
       <span class="msg" id="rmsg"></span></div>
-  </div>
-  <div class="field">
-    <div class="line">
-      <label class="name" for="ON_DB">Порог включения по звуку, dBFS</label>
-      <input type="number" id="ON_DB" step="1" min="-80" max="0">
-    </div>
-    <small>Звук громче порога включает ресивер. Порог двигается красной меткой на шкале вверху. Молчащая колонка даёт около −62.</small>
   </div>
   <div class="field">
     <div class="line">
@@ -2404,7 +2406,6 @@ function syncThr() {
   const v = Number($("ON_DB").value);
   if ($("ON_DB").value.trim() === "" || isNaN(v)) return;
   $("thr").style.left = "calc(" + Math.max(0, Math.min(100, (v + 80) / 80 * 100)) + "% - 1px)";
-  $("thrtxt").textContent = "порог " + minus(v);
 }
 function collect() {
   const o = {};
@@ -2509,7 +2510,6 @@ function show(st) {
   $("lvltxt").textContent = "звук от колонки " + fmt(st.level) + " dBFS";
   if (!dirty) {
     $("thr").style.left = "calc(" + pct(st.settings.ON_DB) + "% - 1px)";
-    $("thrtxt").textContent = "порог " + minus(st.settings.ON_DB);
   }
 
   put("tvvol", db(st.tv_vol_db));
@@ -2573,7 +2573,7 @@ $("form").addEventListener("input", () => setDirty(true));
   mark.addEventListener("pointermove", e => { if (pad.classList.contains("drag")) pick(e); });
   for (const t of ["pointerup", "pointercancel"]) mark.addEventListener(t, () => pad.classList.remove("drag"));
 }
-$("ON_DB").addEventListener("input", syncThr);
+$("ON_DB").addEventListener("input", () => { syncThr(); setDirty(true); });   // поле вне формы: её событие input сюда не доходит
 $("voldn").addEventListener("click", () => stepVol(-0.5));
 $("volup").addEventListener("click", () => stepVol(0.5));
 $("reset").addEventListener("click", () => { if (saved) fill(saved); });
