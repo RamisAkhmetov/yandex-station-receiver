@@ -35,7 +35,7 @@ def env(name, default):
 CAPTURE = env("CAPTURE", "auto")                  # auto = HiFiBerry, иначе USB-карта, иначе любая с записью
 PLAYBACK = env("PLAYBACK", "auto")                # auto = первая HDMI-карта
 RATE = int(env("RATE", "48000"))
-ON_DB = float(env("ON_DB", "-45"))                # порог сигнала, dBFS (пик)
+ON_DB = float(env("ON_DB", "-60"))                # порог сигнала, dBFS (пик)
 ON_SEC = float(env("ON_SEC", "0.3"))              # сколько держится сигнал до включения
 REARM_SEC = float(env("REARM_SEC", "10"))         # пауза, после которой сигнал снова включает ресивер
 OFF_SEC = float(env("OFF_SEC", "900"))            # тишина до standby
@@ -444,15 +444,43 @@ def restore_tv_volume(reason):
 tv_lock = threading.Lock()
 
 
+def give_receiver_to_tv():
+    """Явно переключить ресивер на звук ТВ. Обычно это делает сам ТВ, когда включается,
+    но ресивер его команду иногда пропускает (она приходит в ту же секунду, что и наша
+    серия нажатий громкости) и остаётся на входе малины — ТВ работает без звука.
+    System Audio Mode Request с адресом ТВ: по стандарту ресивер переключается на вход
+    источника с этим адресом. Сообщение адресовано ресиверу, ТВ его не видит."""
+    if not CAL["use_sam"] or tv_is_on() is not True or rcv_power() != "on":
+        return   # ТВ уже выключили или ресивер погас — будить его незачем
+    log("CEC: переключаю ресивер на звук ТВ")
+    cec("--to", RECEIVER_LA, "--system-audio-mode-request", "phys-addr=0.0.0.0")
+
+
 def tv_took_over(reason):
-    """ТВ забрал ресивер во время сессии Алисы — вернуть громкость ТВ."""
+    """ТВ забрал ресивер во время сессии Алисы — вернуть громкость ТВ и вход ТВ."""
     with tv_lock:
         if not state.get("session"):
             return
         set_session(False)
         state["we_are_source"] = False
-        restore_tv_volume(reason)
+        restore_tv_volume(reason)   # сначала громкость: иначе ТВ заиграет на громкости Алисы
+        give_receiver_to_tv()
 
+
+def wake_receiver_for_tv():
+    """ТВ включился, а ресивер остался в standby — ТВ играет без звука. Так бывает, когда
+    ресивер перед этим выключил мост: ТВ при включении его не будит. Тот же System Audio
+    Mode Request с адресом ТВ включает ресивер и ставит его на звук ТВ.
+    Вызывается один раз на включение ТВ: если ресивер потом выключат руками, мост не спорит."""
+    with tv_lock:
+        if (not CAL["use_sam"] or state.get("session") or state.get("calibrating")
+                or tv_is_on() is not True or rcv_power() != "standby"):
+            return
+        log("CEC: ТВ включён, а ресивер выключен — включаю ресивер на звук ТВ")
+        cec("--to", RECEIVER_LA, "--system-audio-mode-request", "phys-addr=0.0.0.0")
+
+
+TV_WAKE_DELAY = 8   # с: столько ждём, что ТВ разбудит ресивер сам
 
 tv_wake = threading.Event()
 
@@ -462,6 +490,7 @@ def tv_watch():
     ТВ включён и источник не мы -> запоминаем громкость ресивера как громкость ТВ.
     ТВ включился во время сессии Алисы -> отдаём ресивер ТВ с его громкостью."""
     tv_was_on = None
+    wake_at = None   # когда проверить, что ресивер проснулся вслед за ТВ
     while True:
         # пока ТВ включён — опрос чаще, чтобы поймать последнюю громкость перед выключением
         tv_wake.wait(3 if tv_was_on else 10)
@@ -476,6 +505,13 @@ def tv_watch():
             # узнать, что показывает ТВ: источник ответит ACTIVE_SOURCE, монитор обновит path
             state["path"] = None
             cec("--to", "15", "--request-active-source")
+        if tv_on and tv_was_on is False:
+            wake_at = time.time() + TV_WAKE_DELAY
+        elif not tv_on:
+            wake_at = None
+        if wake_at is not None and time.time() >= wake_at:
+            wake_at = None
+            wake_receiver_for_tv()
         if tv_on and tv_was_on is False and state.get("session"):
             tv_took_over("включился ТВ")
         elif state.get("session") or volume_lock.locked():
@@ -1067,17 +1103,17 @@ def _calibrate(new, settings):
     dev = detect_devices()
     rcv, tv = dev["receiver"], dev["tv"]
     if not rcv["present"]:
-        raise CalError("ресивер не отвечает по CEC — включите на нём управление по HDMI (HDMI Control / CEC)")
+        raise CalError("ресивер не отвечает по CEC, включите на нём управление по HDMI (HDMI Control / CEC)")
     cal_log("ресивер: %s %s, питание: %s"
             % (rcv["vendor"] or "?", rcv["name"] or "", rcv["power"] or "нет ответа"))
     cal_log("ТВ: " + ("%s, питание: %s" % (tv["vendor"] or "?", tv["power"] or "нет ответа")
                       if tv["present"] else "не отвечает"))
     if tv["power"] in ("on", "to-on"):
-        raise CalError("телевизор включён — выключите его и запустите калибровку снова")
+        raise CalError("телевизор включён, выключите его и запустите калибровку снова")
     if state.get("session") or time.monotonic() - state.get("last_signal", 0) < 5:
-        raise CalError("Алиса играет — дождитесь тишины и выключения ресивера")
+        raise CalError("Алиса играет, дождитесь тишины и выключения ресивера")
     if rcv["power"] != "standby":
-        raise CalError("ресивер включён — выключите его и запустите калибровку снова")
+        raise CalError("ресивер включён, выключите его и запустите калибровку снова")
     new["receiver_vendor"] = rcv["vendor"] or ""
     new["receiver_name"] = rcv["name"] or ""
     new["tv_vendor"] = tv["vendor"] or ""
@@ -1130,7 +1166,7 @@ def _calibrate(new, settings):
         # --- адрес малины за ресивером, переключение, System Audio Mode
         our = our_addr_behind_receiver() or known
         if not our:
-            raise CalError("не определился адрес малины за ресивером — "
+            raise CalError("не определился адрес малины за ресивером, "
                            "малина должна быть подключена к HDMI-входу ресивера")
         remember_our_pa(our)
         cal_log("адрес малины за ресивером: %s" % our)
@@ -1313,7 +1349,7 @@ def post_settings(data):
 def post_calibration(data):
     """Ручная правка параметров калибровки."""
     if calib["running"]:
-        raise ValueError("идёт автокалибровка — дождитесь её окончания")
+        raise ValueError("идёт автокалибровка, дождитесь её окончания")
     new = check_cal(data)
     with settings_lock:
         changed = sorted(k for k, v in new.items() if CAL[k] != v)
@@ -1332,7 +1368,7 @@ def post_calibration(data):
 
 def post_reboot(data):
     if calib["running"]:
-        raise ValueError("идёт автокалибровка — дождитесь её окончания")
+        raise ValueError("идёт автокалибровка, дождитесь её окончания")
     log("веб: перезагрузка малины по кнопке")
     bg(lambda: (time.sleep(2), reboot_now()))   # сначала ответить странице
     return {"rebooting": True}
@@ -1350,14 +1386,14 @@ def post_remember_volume(data):
     if not CAL["volume_control"]:
         raise ValueError("ресивер не управляется по громкости (см. калибровку)")
     if rcv_power() != "on":
-        raise ValueError("ресивер выключен — включите его и выставьте нужную громкость")
+        raise ValueError("ресивер выключен, включите его и выставьте нужную громкость")
     vol = audio_status()[0]
     if vol is None:
         raise ValueError("ресивер не сообщил громкость")
     db = vol_db(vol)
     lo, hi = vol_limits()
     if db > hi:
-        raise ValueError("сейчас %g дБ — это выше разрешённого предела %g дБ" % (db, hi))
+        raise ValueError("сейчас %g дБ, это выше разрешённого предела %g дБ" % (db, hi))
     changed = apply_settings({"VOLUME_DB": "%g" % db})
     return {"changed": changed, "settings": current_settings(), "volume_db": db}
 
@@ -1983,9 +2019,14 @@ header .sub { margin-left:auto; font-size:13px; color:var(--muted); text-align:r
 .chip.on i { background:var(--display-glow); box-shadow:0 0 8px var(--display-glow); }
 .chip.wait i { background:#e0b04a; }
 .chip.err i { background:#f07070; }
-.meter { position:relative; height:8px; border-radius:4px; background:var(--track); overflow:hidden; }
-.meter i { position:absolute; inset:0 auto 0 0; width:0; background:var(--display-glow); opacity:.85; transition:width .15s linear; }
-.meter b { position:absolute; top:-2px; bottom:-2px; width:2px; background:#f07070; }
+.meterpad { padding:18px 0; margin:-12px 0; user-select:none; -webkit-user-select:none; }
+.meter { position:relative; height:8px; border-radius:4px; background:var(--track); }
+.meter i { position:absolute; inset:0 auto 0 0; width:0; border-radius:4px; background:var(--display-glow); opacity:.85; transition:width .15s linear; }
+.meter b { position:absolute; top:-9px; bottom:-9px; width:4px; margin-left:-1px; border-radius:2px; background:#f07070; box-shadow:0 0 0 2px var(--bg, transparent); }
+.meter b { cursor:ew-resize; touch-action:none; }
+.meter b::after { content:""; position:absolute; inset:-9px -20px; }   /* область захвата 44×44 */
+.meter b:hover, .meterpad.drag .meter b { width:6px; margin-left:-2px; }
+.meterpad.drag { cursor:ew-resize; }
 .scale { display:flex; justify-content:space-between; gap:8px; font:12px/1 var(--mono); color:var(--display-dim);
          font-variant-numeric:tabular-nums; }
 @media (prefers-reduced-motion: reduce) { .meter i { transition:none; } }
@@ -1997,6 +2038,8 @@ header .sub { margin-left:auto; font-size:13px; color:var(--muted); text-align:r
 .card > .field:first-child, .card h2 + .field, .fold-body > .field:first-child { border-top:0; }
 .field .line { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:44px; }
 .field .name { flex:1 1 auto; min-width:0; }
+.field .line.wrap { flex-wrap:wrap; justify-content:flex-end; }
+.field .line.wrap .name { flex:1 1 200px; }
 .field small { color:var(--muted); font-size:13.5px; line-height:1.4; }
 input[type=number], input[type=text], select {
   font:inherit; font-size:16px; color:var(--fg); background:var(--sunk); border:1px solid var(--line);
@@ -2007,7 +2050,7 @@ input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-v
   outline:2px solid var(--accent); outline-offset:2px; }
 
 /* громкость: степпер */
-.stepper { display:flex; align-items:center; gap:6px; }
+.stepper { display:flex; align-items:center; gap:6px; flex:none; }
 .stepper input { width:84px; text-align:center; }
 .stepper button { width:44px; height:44px; padding:0; font-size:22px; line-height:1; }
 
@@ -2069,44 +2112,51 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
 </header>
 
 <section class="display" aria-label="Состояние">
-  <div class="top"><span>Ресивер · <b id="rcv">—</b></span><span id="rvolnote"></span></div>
-  <div class="readout off" id="readout"><span class="v num" id="rvol">—</span><span class="u" id="rvolu"></span></div>
+  <div class="top"><span>Ресивер: <b id="rcv">...</b></span><span id="rvolnote"></span></div>
+  <div class="readout off" id="readout"><span class="v num" id="rvol">...</span><span class="u" id="rvolu"></span></div>
   <div class="readout-note" id="rnote"></div>
   <div class="chips">
-    <span class="chip" id="alicechip"><i></i><span id="alice">Алиса: —</span></span>
-    <span class="chip" id="tvchip"><i></i><span id="tv">ТВ: —</span></span>
+    <span class="chip" id="alicechip"><i></i><span id="alice">Алиса</span></span>
+    <span class="chip" id="tvchip"><i></i><span id="tv">Телевизор</span></span>
   </div>
   <div>
-    <div class="meter" aria-hidden="true"><i id="lvl"></i><b id="thr"></b></div>
-    <div class="scale" style="margin-top:6px"><span id="lvltxt">вход — dBFS</span><span id="thrtxt">порог —</span></div>
+    <div class="meterpad" id="thrpad" title="Красная метка: порог включения, её можно двигать"><div class="meter" id="meter" aria-hidden="true"><i id="lvl"></i><b id="thr"></b></div></div>
+    <div class="scale" style="margin-top:6px"><span id="lvltxt">звук от колонки</span><span id="thrtxt">порог</span></div>
   </div>
 </section>
 
 <form id="form" novalidate>
 <section class="card">
   <div class="field">
-    <div class="line">
-      <label class="name" for="VOLUME_DB">Громкость Алисы, дБ</label>
+    <div class="line wrap">
+      <label class="name" for="VOLUME_DB">Выставить громкость на ресивере при включении Алисы, дБ</label>
       <div class="stepper">
         <button type="button" class="quiet" id="voldn" aria-label="Тише на 0,5 дБ">−</button>
-        <input type="number" id="VOLUME_DB" step="0.5" placeholder="—">
+        <input type="number" id="VOLUME_DB" step="0.5" placeholder="нет">
         <button type="button" class="quiet" id="volup" aria-label="Громче на 0,5 дБ">+</button>
       </div>
     </div>
-    <small>Ставится на ресивере, когда Алиса его включает; если играет сейчас — сразу. Пусто — не трогать.
+    <small>Если Алиса уже играет, громкость поменяется сразу. Пустое поле: громкость не трогать.
       <span id="vlim"></span></small>
-    <div class="row-btns"><button type="button" class="link" id="remember">Взять текущую громкость ресивера</button>
+    <div class="row-btns"><button type="button" class="link" id="remember">Подставить громкость, которая сейчас на ресивере</button>
       <span class="msg" id="rmsg"></span></div>
   </div>
   <div class="field">
     <div class="line">
-      <label class="name" for="STANDBY">Выключать ресивер после тишины</label>
+      <label class="name" for="ON_DB">Порог включения по звуку, dBFS</label>
+      <input type="number" id="ON_DB" step="1" min="-80" max="0">
+    </div>
+    <small>Звук громче порога включает ресивер. Порог двигается красной меткой на шкале вверху. Молчащая колонка даёт около −62.</small>
+  </div>
+  <div class="field">
+    <div class="line">
+      <label class="name" for="STANDBY">Автовыключение</label>
       <span class="switch"><input type="checkbox" id="STANDBY"><span></span></span>
     </div>
   </div>
   <div class="field">
     <div class="line">
-      <label class="name" for="OFF_SEC">Тишина до выключения, с</label>
+      <label class="name" for="OFF_SEC">Выключать через столько секунд тишины</label>
       <input type="number" id="OFF_SEC" step="1" min="10" max="86400">
     </div>
   </div>
@@ -2114,32 +2164,27 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
 
 <div class="folds" id="folds">
   <details id="d-state">
-    <summary>Подробности состояния <span class="hint" id="pihint"></span></summary>
+    <summary>Состояние <span class="hint" id="pihint"></span></summary>
     <div class="fold-body">
-      <div class="kv"><span>Громкость ТВ (запомнена)</span><span id="tvvol">—</span></div>
-      <div class="kv"><span>Ресивером управляет мост</span><span id="sess">—</span></div>
-      <div class="kv"><span>Малина</span><span id="pi">—</span></div>
-      <div class="kv"><span>Оперативная память</span><span id="ram">—</span></div>
-      <div class="kv"><span>SD-карта</span><span id="disk">—</span></div>
+      <div class="kv"><span>Запомненная громкость телевизора</span><span id="tvvol">...</span></div>
+      <div class="kv"><span>Ресивер занят Алисой</span><span id="sess">...</span></div>
+      <div class="kv"><span>Температура и питание малины</span><span id="pi">...</span></div>
+      <div class="kv"><span>Оперативная память</span><span id="ram">...</span></div>
+      <div class="kv"><span>Карта памяти</span><span id="disk">...</span></div>
     </div>
   </details>
 
   <details id="d-signal">
-    <summary>Определение сигнала <span class="hint"></span></summary>
+    <summary>Чувствительность <span class="hint"></span></summary>
     <div class="fold-body">
       <div class="field">
-        <div class="line"><label class="name" for="ON_DB">Порог сигнала, dBFS</label>
-          <input type="number" id="ON_DB" step="1" min="-80" max="0"></div>
-        <small>Красная метка на шкале. Выше порога — Алиса играет. Фон молчащей колонки около −62.</small>
-      </div>
-      <div class="field">
-        <div class="line"><label class="name" for="ON_SEC">Сигнал держится до включения, с</label>
+        <div class="line"><label class="name" for="ON_SEC">Сколько секунд должен длиться звук, чтобы включить ресивер</label>
           <input type="number" id="ON_SEC" step="0.05" min="0.05" max="10"></div>
       </div>
       <div class="field">
-        <div class="line"><label class="name" for="REARM_SEC">Пауза до повторного включения, с</label>
+        <div class="line"><label class="name" for="REARM_SEC">Пауза в секундах, после которой ресивер включается заново</label>
           <input type="number" id="REARM_SEC" step="1" min="1" max="600"></div>
-        <small>После такой паузы новый сигнал снова включает и переключает ресивер.</small>
+        <small>Если Алиса молчала дольше, мост снова включит ресивер и переключит вход.</small>
       </div>
     </div>
   </details>
@@ -2148,24 +2193,23 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
     <summary>Дополнительно <span class="hint"></span></summary>
     <div class="fold-body">
       <div class="field">
-        <div class="line"><label class="name" for="WATCHDOG_SEC">Проверка «ресивер включён», с</label>
+        <div class="line"><label class="name" for="WATCHDOG_SEC">Раз во сколько секунд проверять, что ресивер включён</label>
           <input type="number" id="WATCHDOG_SEC" step="1" min="0" max="3600"></div>
-        <small>Пока Алиса играет: ресивер оказался выключен — включить. 0 — не проверять.</small>
+        <small>Работает, пока играет Алиса. Если ресивер выключили, мост включит его снова. 0: не проверять.</small>
       </div>
       <div class="field">
         <div class="line"><label class="name" for="HDMI_AUDIO">Передавать звук на ресивер по HDMI</label>
           <span class="switch"><input type="checkbox" id="HDMI_AUDIO"><span></span></span></div>
-        <small>Выключить, если колонка подключена к аналоговому входу ресивера, привязанному к HDMI-входу
-          малины: тогда малина только следит за сигналом.</small>
+        <small>Выключите, если колонка подключена кабелем к аналоговому входу ресивера. Малина тогда только следит за звуком.</small>
       </div>
       <div class="field">
         <div class="line"><label class="name" for="WAKE_TV">Включать и выключать телевизор</label>
           <span class="switch"><input type="checkbox" id="WAKE_TV"><span></span></span></div>
       </div>
       <div class="field">
-        <div class="line"><label class="name" for="DEBUG">Уровень сигнала в журнал</label>
+        <div class="line"><label class="name" for="DEBUG">Записывать уровень звука в журнал</label>
           <span class="switch"><input type="checkbox" id="DEBUG"><span></span></span></div>
-        <small>Раз в секунду, для подбора порога. Не оставлять включённым.</small>
+        <small>Пишет раз в секунду. Нужно только при подборе порога, потом выключите.</small>
       </div>
     </div>
   </details>
@@ -2174,12 +2218,12 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
     <summary>Перезагрузка <span class="hint" id="rbhint"></span></summary>
     <div class="fold-body">
       <div class="field">
-        <div class="line"><label class="name" for="REBOOT_AUTO">По расписанию раз в неделю</label>
+        <div class="line"><label class="name" for="REBOOT_AUTO">Перезагружать раз в неделю</label>
           <span class="switch"><input type="checkbox" id="REBOOT_AUTO"><span></span></span></div>
-        <small>Если в это время играет Алиса, малина дождётся тишины, но не дольше двух часов.</small>
+        <small>Если в это время играет Алиса, перезагрузка подождёт тишины, но не дольше двух часов.</small>
       </div>
       <div class="field">
-        <div class="line"><label class="name" for="REBOOT_WEEKDAY">День</label>
+        <div class="line"><label class="name" for="REBOOT_WEEKDAY">День недели</label>
           <select id="REBOOT_WEEKDAY" style="width:auto">
             <option value="0">понедельник</option><option value="1">вторник</option><option value="2">среда</option>
             <option value="3">четверг</option><option value="4">пятница</option><option value="5">суббота</option>
@@ -2192,7 +2236,7 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
         <small id="rbnext"></small>
       </div>
       <div class="field">
-        <div class="row-btns"><button type="button" class="quiet" id="reboot">Перезагрузить малину сейчас</button>
+        <div class="row-btns"><button type="button" class="quiet" id="reboot">Перезагрузить сейчас</button>
           <span class="msg" id="rbmsg"></span></div>
         <div class="confirm" id="rbconfirm" hidden>
           <span id="rbwarn">Малина перезагрузится, мост будет недоступен около минуты.</span>
@@ -2207,18 +2251,18 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
 
 <div class="folds">
   <details id="d-cal">
-    <summary>Калибровка под ресивер и ТВ <span class="hint" id="calhint"></span></summary>
+    <summary>Подстройка под ресивер и телевизор <span class="hint" id="calhint"></span></summary>
     <div class="fold-body">
-      <div class="kv"><span>Ресивер</span><span id="drcv">—</span></div>
-      <div class="kv"><span>Телевизор</span><span id="dtv">—</span></div>
-      <div class="kv"><span>Автокалибровка</span><span id="cwhen">—</span></div>
+      <div class="kv"><span>Ресивер</span><span id="drcv">...</span></div>
+      <div class="kv"><span>Телевизор</span><span id="dtv">...</span></div>
+      <div class="kv"><span>Последняя автокалибровка</span><span id="cwhen">...</span></div>
       <div class="row-btns" style="margin-top:8px">
         <button type="button" id="calib">Запустить автокалибровку</button>
         <span class="msg" id="cmsg"></span>
       </div>
       <div class="confirm" id="calconfirm" hidden style="margin-top:10px">
-        <span>Телевизор и ресивер выключены, Алиса молчит? Мост включит ресивер на 1–2 минуты, уменьшит и вернёт
-          громкость, затем выключит. Параметры ниже и порог сигнала будут перезаписаны измеренными.</span>
+        <span>Телевизор и ресивер выключены, Алиса молчит? Мост включит ресивер на 1-2 минуты, убавит и вернёт
+          громкость, затем выключит. Параметры ниже и порог включения заменятся измеренными.</span>
         <div class="row-btns"><button type="button" id="calgo">Запустить</button>
           <button type="button" class="ghost" id="calno">Отмена</button></div>
       </div>
@@ -2227,65 +2271,65 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
       <form id="cform" novalidate>
         <h3>Включение и переключение</h3>
         <div class="field">
-          <div class="line"><label class="name" for="power_on_method">Чем включать ресивер</label>
+          <div class="line"><label class="name" for="power_on_method">Как включать ресивер</label>
             <select id="power_on_method">
-              <option value="power-on-function">кнопка «включить»</option>
-              <option value="sam">запрос System Audio</option>
-              <option value="power">кнопка питания</option>
+              <option value="power-on-function">командой включения</option>
+              <option value="sam">запросом звука (System Audio)</option>
+              <option value="power">кнопкой питания</option>
             </select></div>
         </div>
         <div class="field">
-          <div class="line"><label class="name" for="power_wait_sec">Ждать включения, с</label>
+          <div class="line"><label class="name" for="power_wait_sec">Сколько секунд ждать включения</label>
             <input type="number" id="power_wait_sec" step="1" min="3" max="120"></div>
         </div>
         <div class="field">
-          <div class="line"><label class="name" for="switch_method">Чем переключать вход</label>
+          <div class="line"><label class="name" for="switch_method">Как переключать вход ресивера</label>
             <select id="switch_method">
               <option value="stream-path">Set Stream Path</option>
               <option value="active-source">Active Source</option>
             </select></div>
-          <small>Автоматически не определяется. Set Stream Path не заставляет ТВ потом включаться на малине;
-            Active Source — если ресивер иначе не переключается.</small>
+          <small>Само не определяется. С Set Stream Path телевизор потом не включается на входе малины.
+            Active Source нужен, если ресивер иначе не переключается.</small>
         </div>
         <div class="field">
-          <div class="line"><label class="name" for="use_sam">Запрашивать System Audio Mode</label>
+          <div class="line"><label class="name" for="use_sam">Звук через колонки ресивера</label>
             <span class="switch"><input type="checkbox" id="use_sam"><span></span></span></div>
-          <small>Звук на колонки ресивера, а не на ТВ.</small>
+          <small>Мост просит ресивер играть звук самому, а не отдавать его телевизору. Заодно включает ресивер, если телевизор включили, а ресивер остался выключен.</small>
         </div>
         <div class="field">
-          <div class="line"><label class="name" for="tv_power_reply">ТВ отвечает по CEC, когда выключен</label>
+          <div class="line"><label class="name" for="tv_power_reply">Выключенный телевизор отвечает на запросы</label>
             <span class="switch"><input type="checkbox" id="tv_power_reply"><span></span></span></div>
-          <small>Если нет — молчание ТВ считается «выключен».</small>
+          <small>Если нет, молчащий телевизор считается выключенным.</small>
         </div>
 
         <h3>Громкость</h3>
         <div class="field">
-          <div class="line"><label class="name" for="volume_control">Мост управляет громкостью</label>
+          <div class="line"><label class="name" for="volume_control">Менять громкость ресивера</label>
             <span class="switch"><input type="checkbox" id="volume_control"><span></span></span></div>
         </div>
         <div class="field">
-          <div class="line"><label class="name" for="abs_volume">Громкость одним сообщением (CEC 2.0)</label>
+          <div class="line"><label class="name" for="abs_volume">Ставить громкость одной командой (CEC 2.0)</label>
             <span class="switch"><input type="checkbox" id="abs_volume"><span></span></span></div>
         </div>
         <div class="field">
-          <div class="line"><label class="name" for="vol_step">Шаг нажатия, ед. 0–100</label>
+          <div class="line"><label class="name" for="vol_step">На сколько меняет громкость одно нажатие (шкала 0-100)</label>
             <input type="number" id="vol_step" step="0.01" min="0.05" max="20"></div>
         </div>
         <div class="field">
-          <label class="name" for="hold_table">Серии удержания, «нажатий:единиц»</label>
+          <label class="name" for="hold_table">Удержание кнопки, в виде нажатий:единиц</label>
           <input type="text" id="hold_table" style="width:100%" autocomplete="off" spellcheck="false">
-          <small>Сколько единиц проходит громкость за серию нажатий без отпускания. Пусто — только одиночные.</small>
+          <small>На сколько единиц уходит громкость за серию нажатий без отпускания. Пустое поле: только одиночные нажатия.</small>
         </div>
         <div class="field">
-          <div class="line"><label class="name" for="volume_wait_sec">Ждать ответа о громкости, с</label>
+          <div class="line"><label class="name" for="volume_wait_sec">Сколько секунд ждать ответа о громкости</label>
             <input type="number" id="volume_wait_sec" step="1" min="3" max="180"></div>
         </div>
         <div class="field">
-          <div class="line"><span class="name">Шкала: дБ при 0 и при 100</span>
+          <div class="line"><span class="name">Громкость в дБ при 0 и при 100</span>
             <span class="row-btns" style="flex-wrap:nowrap">
               <input type="number" id="vol_min_db" step="0.5" style="width:78px" aria-label="дБ при 0">
               <input type="number" id="vol_max_db" step="0.5" style="width:78px" aria-label="дБ при 100"></span></div>
-          <small>Только чтобы цифры совпадали с дисплеем ресивера: дБ = минимум + CEC / 100 × (максимум − минимум).</small>
+          <small>Нужно только чтобы цифры совпадали с дисплеем ресивера.</small>
         </div>
         <div class="row-btns" style="margin-top:12px">
           <button type="submit" id="csave">Сохранить калибровку</button>
@@ -2300,7 +2344,7 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
     <summary>Оборудование <span class="hint"></span></summary>
     <div class="fold-body">
       <div id="hw"></div>
-      <small style="display:block; color:var(--muted); margin-top:8px">Меняется в файле настроек, затем перезапуск сервиса.</small>
+      <small style="display:block; color:var(--muted); margin-top:8px">Меняется в файле настроек, после этого перезапустите сервис.</small>
     </div>
   </details>
 
@@ -2323,8 +2367,8 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
 const $ = id => document.getElementById(id);
 const KEYS = ["VOLUME_DB","STANDBY","OFF_SEC","ON_DB","ON_SEC","REARM_SEC","WATCHDOG_SEC","HDMI_AUDIO","WAKE_TV","DEBUG",
   "REBOOT_AUTO","REBOOT_WEEKDAY","REBOOT_TIME"];
-const HW = {CAPTURE:"Захват звука", PLAYBACK:"Вывод звука", RATE:"Частота, Гц", CEC_DEV:"Устройство CEC",
-  RECEIVER_LA:"Адрес ресивера (логический)", OSD_NAME:"Имя на шине CEC", our_pa:"Адрес малины за ресивером",
+const HW = {CAPTURE:"Вход звука", PLAYBACK:"Выход звука", RATE:"Частота, Гц", CEC_DEV:"Устройство CEC",
+  RECEIVER_LA:"Номер ресивера на шине CEC", OSD_NAME:"Имя малины на шине CEC", our_pa:"Адрес малины за ресивером",
   CONFIG_FILE:"Файл настроек", CAL_FILE:"Файл калибровки"};
 const CKEYS = ["power_on_method","power_wait_sec","switch_method","use_sam","tv_power_reply","volume_control",
   "abs_volume","vol_step","hold_table","volume_wait_sec","vol_min_db","vol_max_db"];
@@ -2332,7 +2376,7 @@ let saved = null, dirty = false, fails = 0, csaved = null, cdirty = false, wasCa
 
 const minus = s => String(s).replace("-", "−");
 const fmt = (v, d = 1) => minus(Number(v).toFixed(d).replace(".", ","));
-const db = v => v == null ? "—" : (v > 0 ? "+" : "") + fmt(v) + " дБ";
+const db = v => v == null ? "нет" : (v > 0 ? "+" : "") + fmt(v) + " дБ";
 const span = (cls, text) => { const s = document.createElement("span"); s.className = cls; s.textContent = text; return s; };
 const put = (id, ...nodes) => $(id).replaceChildren(...nodes);
 function size(b) {
@@ -2354,7 +2398,13 @@ function fill(s) {
     const el = $(k);
     if (el.type === "checkbox") el.checked = !!s[k]; else el.value = s[k] == null ? "" : s[k];
   }
-  saved = s; setDirty(false);
+  saved = s; setDirty(false); syncThr();
+}
+function syncThr() {
+  const v = Number($("ON_DB").value);
+  if ($("ON_DB").value.trim() === "" || isNaN(v)) return;
+  $("thr").style.left = "calc(" + Math.max(0, Math.min(100, (v + 80) / 80 * 100)) + "% - 1px)";
+  $("thrtxt").textContent = "порог " + minus(v);
 }
 function collect() {
   const o = {};
@@ -2417,7 +2467,7 @@ function showCal(st) {
   if (cb.lines.length) { $("calog").hidden = false; $("calog").textContent = cb.lines.join("\n"); }
   const m = $("cmsg");
   if (cb.running) { m.className = "msg"; m.textContent = "идёт калибровка…"; }
-  else if (wasCalib) { m.className = "msg " + (cb.ok ? "ok" : "bad"); m.textContent = cb.ok ? "Готово, параметры обновлены" : "Не выполнена, см. журнал ниже"; }
+  else if (wasCalib) { m.className = "msg " + (cb.ok ? "ok" : "bad"); m.textContent = cb.ok ? "Готово, параметры обновлены" : "Не получилось, причина в журнале ниже"; }
   if (wasCalib && !cb.running) { fillCal(c); fill(st.settings); }
   else if (csaved === null || !cdirty) fillCal(c);
   wasCalib = cb.running;
@@ -2433,32 +2483,34 @@ async function post(url, body) {
 function show(st) {
   last = st;
   showCal(st);
-  $("sub").textContent = st.host + " · " + dur(st.uptime);
+  $("sub").textContent = st.host + ", работает " + dur(st.uptime);
   $("conn").className = "dot";
 
   const p = st.rcv_power, on = p === "on";
   $("rcv").textContent = p == null ? "нет ответа" : on ? "включён" : p === "standby" ? "выключен" : p;
   $("readout").className = "readout" + (on && st.rcv_vol_db != null ? "" : " off");
   if (on && st.rcv_vol_db != null) { $("rvol").textContent = (st.rcv_vol_db > 0 ? "+" : "") + fmt(st.rcv_vol_db); $("rvolu").textContent = "дБ"; }
-  else { $("rvol").textContent = p == null ? "нет связи" : on ? "—" : "standby"; $("rvolu").textContent = ""; }
+  else { $("rvol").textContent = p == null ? "нет связи" : on ? "..." : "выключен"; $("rvolu").textContent = ""; }
   $("rvolnote").textContent = on && st.rcv_muted ? "без звука" : "";
   const target = st.settings.VOLUME_DB;
-  $("rnote").textContent = st.session ? "включила Алиса" + (target != null ? " · цель " + db(target) : "")
+  $("rnote").textContent = st.session ? "включила Алиса" + (target != null ? ", громкость " + db(target) : "")
     : target != null ? "для Алисы: " + db(target) : "громкость для Алисы не задана";
 
   const ac = $("alicechip");
   if (st.playing) { ac.className = "chip on"; $("alice").textContent = "Алиса играет"; }
-  else if (st.active) { ac.className = "chip wait"; $("alice").textContent = "тишина · выкл. через " + st.off_in + " с"; }
+  else if (st.active) { ac.className = "chip wait"; $("alice").textContent = "тишина, выключу через " + st.off_in + " с"; }
   else { ac.className = "chip"; $("alice").textContent = "Алиса молчит"; }
   const tc = $("tvchip");
   tc.className = "chip" + (st.tv_on ? " on" : st.tv_on == null ? " err" : "");
-  $("tv").textContent = st.tv_on == null ? "ТВ не отвечает" : st.tv_on ? "ТВ включён" : "ТВ выключен";
+  $("tv").textContent = st.tv_on == null ? "Телевизор не отвечает" : st.tv_on ? "Телевизор включён" : "Телевизор выключен";
 
   const pct = v => Math.max(0, Math.min(100, (v + 80) / 80 * 100));
   $("lvl").style.width = pct(st.level) + "%";
-  $("thr").style.left = "calc(" + pct(st.settings.ON_DB) + "% - 1px)";
-  $("lvltxt").textContent = "вход " + fmt(st.level) + " dBFS";
-  $("thrtxt").textContent = "порог " + minus(st.settings.ON_DB);
+  $("lvltxt").textContent = "звук от колонки " + fmt(st.level) + " dBFS";
+  if (!dirty) {
+    $("thr").style.left = "calc(" + pct(st.settings.ON_DB) + "% - 1px)";
+    $("thrtxt").textContent = "порог " + minus(st.settings.ON_DB);
+  }
 
   put("tvvol", db(st.tv_vol_db));
   put("sess", st.session ? span("ok", "да, включила Алиса") : "нет");
@@ -2466,24 +2518,24 @@ function show(st) {
   let hint = "", hintCls = "";
   if (st.temp != null) { pi.push(span(st.temp >= 70 ? "bad" : st.temp >= 60 ? "warn" : "", st.temp.toString().replace(".", ",") + " °C")); hint = st.temp.toString().replace(".", ",") + " °C"; }
   if (t != null) {
-    if (t & 0x1) { pi.push(span("bad", " · просадка питания")); hint += " · питание!"; hintCls = "bad"; }
-    else if (t & 0x10000) pi.push(span("warn", " · были просадки питания"));
-    else pi.push(" · питание в норме");
-    if (t & 0x8) { pi.push(span("bad", " · перегрев")); hint += " · перегрев!"; hintCls = "bad"; }
-    else if (t & 0x80000) pi.push(span("warn", " · был перегрев"));
+    if (t & 0x1) { pi.push(span("bad", ", просадка питания")); hint += ", питание!"; hintCls = "bad"; }
+    else if (t & 0x10000) pi.push(span("warn", ", были просадки питания"));
+    else pi.push(", питание в норме");
+    if (t & 0x8) { pi.push(span("bad", ", перегрев")); hint += ", перегрев!"; hintCls = "bad"; }
+    else if (t & 0x80000) pi.push(span("warn", ", был перегрев"));
   }
   put("pi", ...pi);
   $("pihint").className = "hint " + hintCls; $("pihint").textContent = hint;
   const m = st.mem || {};
-  put("ram", m.ram_total == null ? "—" : free(m.ram_avail, m.ram_total));
-  put("disk", m.disk_total == null ? "—" : free(m.disk_free, m.disk_total));
+  put("ram", m.ram_total == null ? "нет данных" : free(m.ram_avail, m.ram_total));
+  put("disk", m.disk_total == null ? "нет данных" : free(m.disk_free, m.disk_total));
 
   if (st.next_reboot) {
     const d = new Date(st.next_reboot * 1000);
     const when = d.toLocaleDateString("ru-RU", {weekday: "short", day: "numeric", month: "short"}) + ", "
                + d.toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
-    $("rbhint").textContent = when; $("rbnext").textContent = "Следующая: " + when + " (время малины).";
-  } else { $("rbhint").textContent = "по расписанию выключена"; $("rbnext").textContent = ""; }
+    $("rbhint").textContent = when; $("rbnext").textContent = "Следующая: " + when + " по часам малины.";
+  } else { $("rbhint").textContent = "расписание выключено"; $("rbnext").textContent = ""; }
   $("vlim").textContent = "Допустимо от " + minus(st.limits.vol_min) + " до " + minus(st.limits.vol_max) + ".";
   $("VOLUME_DB").min = st.limits.vol_min; $("VOLUME_DB").max = st.limits.vol_max;
   if ($("d-hw").open) put("hw", ...Object.keys(HW).filter(k => st.hw[k] != null).map(k => {
@@ -2509,6 +2561,19 @@ async function poll(live) {
 
 /* ---------- события ---------- */
 $("form").addEventListener("input", () => setDirty(true));
+{
+  const pad = $("thrpad");
+  const pick = e => {
+    const r = $("meter").getBoundingClientRect();
+    const v = Math.round(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * 80 - 80);
+    if (String(v) !== $("ON_DB").value) { $("ON_DB").value = v; syncThr(); setDirty(true); }
+  };
+  const mark = $("thr");
+  mark.addEventListener("pointerdown", e => { mark.setPointerCapture(e.pointerId); pad.classList.add("drag"); e.preventDefault(); });
+  mark.addEventListener("pointermove", e => { if (pad.classList.contains("drag")) pick(e); });
+  for (const t of ["pointerup", "pointercancel"]) mark.addEventListener(t, () => pad.classList.remove("drag"));
+}
+$("ON_DB").addEventListener("input", syncThr);
 $("voldn").addEventListener("click", () => stepVol(-0.5));
 $("volup").addEventListener("click", () => stepVol(0.5));
 $("reset").addEventListener("click", () => { if (saved) fill(saved); });
@@ -2552,7 +2617,7 @@ $("calgo").addEventListener("click", async () => {
 });
 
 $("reboot").addEventListener("click", () => {
-  $("rbwarn").textContent = (last && (last.playing || last.session) ? "Сейчас играет Алиса — ресивер останется включённым. " : "")
+  $("rbwarn").textContent = (last && (last.playing || last.session) ? "Сейчас играет Алиса, ресивер останется включённым. " : "")
     + "Малина перезагрузится, мост будет недоступен около минуты.";
   $("rbconfirm").hidden = false; $("reboot").hidden = true;
 });
