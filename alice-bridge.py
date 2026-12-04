@@ -210,6 +210,16 @@ def cec(*args):
             return ""
 
 
+def own_ip():
+    """Адрес малины в домашней сети (по нему открывается страница настроек). Пакеты не отправляются."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            sk.connect(("192.0.2.1", 9))
+            return sk.getsockname()[0]
+    except OSError:
+        return None
+
+
 def phys_addr():
     m = re.search(r"Physical Address\s*:\s*([0-9a-f.]+)", cec(), re.I)
     return m.group(1) if m else "f.f.f.f"
@@ -493,7 +503,11 @@ def tv_watch():
     wake_at = None   # когда проверить, что ресивер проснулся вслед за ТВ
     while True:
         # пока ТВ включён — опрос чаще, чтобы поймать последнюю громкость перед выключением
-        tv_wake.wait(3 if tv_was_on else 10)
+        if tv_was_on is not None or state.get("tv_on") is not None:
+            tv_wake.wait(3 if tv_was_on else 10)   # самый первый опрос — сразу после запуска
+        elif state.get("tv_asked"):
+            tv_wake.wait(3)                        # ТВ пока не ответил — спросить ещё раз скоро
+        state["tv_asked"] = True
         tv_wake.clear()
         if state.get("calibrating"):
             continue   # идёт автокалибровка — громкость и питание сейчас «не настоящие»
@@ -1316,7 +1330,10 @@ def refresh_live():
     try:
         m = re.search(r"pwr-state:\s*([\w-]+)",
                       cec("--to", RECEIVER_LA, "--give-device-power-status"))
-        state["rcv_power"] = m.group(1) if m else None
+        # один пропущенный ответ (шина занята) — ещё не «нет связи»: держим прошлое значение
+        state["rcv_miss"] = 0 if m else state.get("rcv_miss", 0) + 1
+        if m or state["rcv_miss"] >= 3:
+            state["rcv_power"] = m.group(1) if m else None
         if m and m.group(1) == "on":
             audio_status()
         try:
@@ -1513,6 +1530,7 @@ def status():
     lo, hi = vol_limits()
     return {
         "host": socket.gethostname(),
+        "ip": own_ip(),
         "level": round(state.get("level", -96.0), 1),
         "playing": now - state.get("last_signal", 0) < 2,
         "active": active,
@@ -1959,29 +1977,30 @@ PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b7285">
+<meta name="theme-color" content="#1b1f27">
 <title>Мост Алисы</title>
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
 /* Одна колонка под телефон: панель-«дисплей» ресивера, главные настройки, остальное — в свёрнутых разделах */
 :root {
-  --bg:#eef1f4; --surface:#ffffff; --sunk:#f4f6f8; --fg:#121820; --muted:#5b6878; --line:#dbe1e8;
-  --accent:#0b7285; --accent-fg:#ffffff; --ok:#1a7f37; --warn:#9a6700; --bad:#c62828;
-  --display:#0f1c23; --display-fg:#dff3ef; --display-dim:#8fb3ad; --display-glow:#5fd0c0; --track:#26363e;
+  /* палитра iLeanSystems (как в веб-интерфейсе центрального модуля) */
+  --bg:#f7f8fa; --surface:#ffffff; --sunk:#eef0f4; --fg:#14181f; --muted:#5b6474; --line:#e2e6ec;
+  --accent:#c60f49; --accent-fg:#ffffff; --ok:#1e9e63; --warn:#9a6a0c; --bad:#d4544f;
+  --display:#1b1f27; --display-fg:#e8ebf0; --display-dim:#b6bdc9; --display-glow:#2fbf7a; --track:#2c3440; --mark:#ff4a7a;
   --font:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
   --mono:ui-monospace,"SF Mono",Menlo,Consolas,"Roboto Mono",monospace;
   --r:12px;
 }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
-  --bg:#0f1419; --surface:#171e25; --sunk:#11171d; --fg:#e4e9ee; --muted:#8d9aa8; --line:#26313b;
-  --accent:#3fb6c6; --accent-fg:#062027; --ok:#4cc38a; --warn:#e0b04a; --bad:#f07070;
-  --display:#0a1116; --display-fg:#d8f3ee; --display-dim:#7f9e99; --display-glow:#5fd0c0; --track:#1f2c33;
+  --bg:#0f1319; --surface:#171c24; --sunk:#0b0e14; --fg:#e8ebf0; --muted:#9aa3b4; --line:#262d38;
+  --accent:#ff4a7a; --accent-fg:#ffffff; --ok:#2fbf7a; --warn:#f0b43c; --bad:#ff6b62;
+  --display:#0b0e14; --display-fg:#e8ebf0; --display-dim:#9aa3b4; --display-glow:#2fbf7a; --track:#232a35; --mark:#ff4a7a;
   color-scheme:dark; } }
 :root[data-theme="dark"] {
-  --bg:#0f1419; --surface:#171e25; --sunk:#11171d; --fg:#e4e9ee; --muted:#8d9aa8; --line:#26313b;
-  --accent:#3fb6c6; --accent-fg:#062027; --ok:#4cc38a; --warn:#e0b04a; --bad:#f07070;
-  --display:#0a1116; --display-fg:#d8f3ee; --display-dim:#7f9e99; --display-glow:#5fd0c0; --track:#1f2c33;
+  --bg:#0f1319; --surface:#171c24; --sunk:#0b0e14; --fg:#e8ebf0; --muted:#9aa3b4; --line:#262d38;
+  --accent:#ff4a7a; --accent-fg:#ffffff; --ok:#2fbf7a; --warn:#f0b43c; --bad:#ff6b62;
+  --display:#0b0e14; --display-fg:#e8ebf0; --display-dim:#9aa3b4; --display-glow:#2fbf7a; --track:#232a35; --mark:#ff4a7a;
   color-scheme:dark; }
 
 * { box-sizing:border-box; }
@@ -2008,21 +2027,24 @@ header .sub { margin-left:auto; font-size:13px; color:var(--muted); text-align:r
                 font:600 11px/1 var(--mono); letter-spacing:.14em; text-transform:uppercase; color:var(--display-dim); }
 .display .top b { font-weight:600; color:var(--display-fg); }
 .readout { display:flex; align-items:baseline; gap:8px; font-family:var(--mono); font-variant-numeric:tabular-nums; }
-.readout .v { font-size:56px; line-height:1; font-weight:500; letter-spacing:-.03em; color:var(--display-glow); }
-.readout .u { font-size:18px; color:var(--display-dim); }
-.readout.off .v { color:var(--display-dim); font-size:32px; letter-spacing:0; }
+.readout .v { font-size:34px; line-height:1; font-weight:500; letter-spacing:-.03em; color:var(--display-glow); }
+.readout .u { font-size:15px; color:var(--display-dim); }
+.readout.off .v { color:var(--display-dim); font-size:24px; letter-spacing:0; }
 .readout-note { font-size:13px; color:var(--display-dim); min-height:1.2em; }
-.chips { display:flex; flex-wrap:wrap; gap:8px; }
-.chip { display:inline-flex; align-items:center; gap:7px; padding:6px 11px; border-radius:999px;
-        background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.08); font-size:14px; }
-.chip i { width:7px; height:7px; border-radius:50%; background:var(--display-dim); }
-.chip.on i { background:var(--display-glow); box-shadow:0 0 8px var(--display-glow); }
-.chip.wait i { background:#e0b04a; }
-.chip.err i { background:#f07070; }
+.duo { display:grid; grid-template-columns:1fr 1fr; border:1px solid rgba(255,255,255,.08); border-radius:12px;
+       background:rgba(255,255,255,.04); }
+.cell { min-width:0; padding:9px 12px; display:flex; flex-direction:column; gap:3px; }
+.cell + .cell { border-left:1px solid rgba(255,255,255,.08); }
+.cell .st { display:flex; align-items:center; gap:7px; font-size:14px; color:var(--display-fg); }
+.cell .st i { flex:none; width:7px; height:7px; border-radius:50%; background:var(--display-dim); }
+.cell.on .st i { background:var(--display-glow); box-shadow:0 0 8px var(--display-glow); }
+.cell.wait .st i { background:#f0b43c; }
+.cell.err .st i { background:var(--mark); }
+.cell .vol { font-size:13px; color:var(--display-dim); }
 .meterpad { padding:18px 0; margin:-12px 0; user-select:none; -webkit-user-select:none; }
 .meter { position:relative; height:8px; border-radius:4px; background:var(--track); }
 .meter i { position:absolute; inset:0 auto 0 0; width:0; border-radius:4px; background:var(--display-glow); opacity:.85; transition:width .15s linear; }
-.meter b { position:absolute; top:-9px; bottom:-9px; width:4px; margin-left:-1px; border-radius:2px; background:#f07070; box-shadow:0 0 0 2px var(--bg, transparent); }
+.meter b { position:absolute; top:-9px; bottom:-9px; width:4px; margin-left:-1px; border-radius:2px; background:var(--mark); box-shadow:0 0 0 2px var(--bg, transparent); }
 .meter b { cursor:ew-resize; touch-action:none; }
 .meter b::after { content:""; position:absolute; inset:-9px -20px; }   /* область захвата 44×44 */
 .meter b:hover, .meterpad.drag .meter b { width:6px; margin-left:-2px; }
@@ -2117,11 +2139,11 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
 
 <section class="display" aria-label="Состояние">
   <div class="top"><span>Ресивер: <b id="rcv">...</b></span><span id="rvolnote"></span></div>
+  <div class="readout-note">Текущая громкость ресивера</div>
   <div class="readout off" id="readout"><span class="v num" id="rvol">...</span><span class="u" id="rvolu"></span></div>
-  <div class="readout-note" id="rnote"></div>
-  <div class="chips">
-    <span class="chip" id="alicechip"><i></i><span id="alice">Алиса</span></span>
-    <span class="chip" id="tvchip"><i></i><span id="tv">Телевизор</span></span>
+  <div class="duo">
+    <div class="cell" id="alicechip"><div class="st"><i></i><span id="alice">Алиса</span></div><div class="vol" id="rnote"></div></div>
+    <div class="cell" id="tvchip"><div class="st"><i></i><span id="tv">ТВ</span></div><div class="vol" id="rnotetv"></div></div>
   </div>
   <div>
     <div class="meterpad" id="thrpad" title="Красная метка: порог включения, её можно двигать"><div class="meter" id="meter" aria-hidden="true"><i id="lvl"></i><b id="thr"></b></div></div>
@@ -2170,6 +2192,7 @@ pre { margin:0; max-height:50vh; overflow:auto; background:var(--sunk); border:1
     <div class="fold-body">
       <div class="kv"><span>Запомненная громкость телевизора</span><span id="tvvol">...</span></div>
       <div class="kv"><span>Ресивер занят Алисой</span><span id="sess">...</span></div>
+      <div class="kv"><span>Заходить в браузере по адресу</span><span id="addr">...</span></div>
       <div class="kv"><span>Температура и питание малины</span><span id="pi">...</span></div>
       <div class="kv"><span>Оперативная память</span><span id="ram">...</span></div>
       <div class="kv"><span>Карта памяти</span><span id="disk">...</span></div>
@@ -2484,7 +2507,7 @@ async function post(url, body) {
 function show(st) {
   last = st;
   showCal(st);
-  $("sub").textContent = st.host + ", работает " + dur(st.uptime);
+  $("sub").textContent = (st.ip || st.host) + ", работает " + dur(st.uptime);
   $("conn").className = "dot";
 
   const p = st.rcv_power, on = p === "on";
@@ -2494,16 +2517,17 @@ function show(st) {
   else { $("rvol").textContent = p == null ? "нет связи" : on ? "..." : "выключен"; $("rvolu").textContent = ""; }
   $("rvolnote").textContent = on && st.rcv_muted ? "без звука" : "";
   const target = st.settings.VOLUME_DB;
-  $("rnote").textContent = st.session ? "включила Алиса" + (target != null ? ", громкость " + db(target) : "")
-    : target != null ? "для Алисы: " + db(target) : "громкость для Алисы не задана";
+  $("rnote").textContent = target != null ? "громкость " + db(target).replace(",0 ", " ") : "громкость не задана";
 
   const ac = $("alicechip");
-  if (st.playing) { ac.className = "chip on"; $("alice").textContent = "Алиса играет"; }
-  else if (st.active) { ac.className = "chip wait"; $("alice").textContent = "тишина, выключу через " + st.off_in + " с"; }
-  else { ac.className = "chip"; $("alice").textContent = "Алиса молчит"; }
+  if (st.playing) { ac.className = "cell on"; $("alice").textContent = "Алиса играет"; }
+  else if (st.active) { ac.className = "cell wait"; $("alice").textContent = "Алиса: тишина, " + st.off_in + " с"; }
+  else { ac.className = "cell"; $("alice").textContent = "Алиса молчит"; }
   const tc = $("tvchip");
-  tc.className = "chip" + (st.tv_on ? " on" : st.tv_on == null ? " err" : "");
-  $("tv").textContent = st.tv_on == null ? "Телевизор не отвечает" : st.tv_on ? "Телевизор включён" : "Телевизор выключен";
+  tc.className = "cell" + (st.tv_on ? " on" : st.tv_on == null ? " err" : "");
+  $("tv").textContent = st.tv_on == null ? "ТВ не отвечает" : st.tv_on ? "ТВ включён" : "ТВ выключен";
+
+  $("rnotetv").textContent = st.tv_vol_db != null ? "громкость " + db(st.tv_vol_db).replace(",0 ", " ") : "громкости ещё нет";
 
   const pct = v => Math.max(0, Math.min(100, (v + 80) / 80 * 100));
   $("lvl").style.width = pct(st.level) + "%";
@@ -2513,6 +2537,7 @@ function show(st) {
   }
 
   put("tvvol", db(st.tv_vol_db));
+  put("addr", st.ip ? "http://" + st.ip + "/" : "нет сети");
   put("sess", st.session ? span("ok", "да, включила Алиса") : "нет");
   const t = st.throttled, pi = [];
   let hint = "", hintCls = "";
